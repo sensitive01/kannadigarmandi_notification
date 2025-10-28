@@ -45,35 +45,36 @@ app.get('/sen', (req, res) => {
   res.status(200).json({ status: 'OK', message: 'Notification service is running' });
 });
 
-// Send notification to all users by fetching FCM tokens from the API
-app.post('/api/send-notifications', async (req, res) => {
+// Process users and send notifications
+async function processUsers(users, { title, message, imageUrl, data }, res) {
   try {
-    const { title, message, imageUrl, data = {} } = req.body;
-
     if (!title || !message) {
       return res.status(400).json({ success: false, message: 'Title and message are required' });
     }
 
-    // Fetch FCM tokens from the external API
-    const response = await axios.get('https://kannadigaramandi.com/APIs/fethfcmtoken');
-    const users = response.data;
+    // Extract and validate FCM tokens
+    const tokens = users.map(user => user.fcmtoken).filter(token => {
+      const isValid = token && typeof token === 'string' && token.trim() !== '';
+      if (!isValid) {
+        console.log('Invalid token found:', token);
+      }
+      return isValid;
+    });
     
-    if (!users || !Array.isArray(users) || users.length === 0) {
-      return res.status(400).json({ success: false, message: 'No users found to send notifications' });
-    }
-
-    // Extract FCM tokens from the response
-    const tokens = users.map(user => user.fcmtoken).filter(token => token && token.trim() !== '');
+    console.log(`Found ${tokens.length} valid FCM tokens out of ${users.length} users`);
     
     if (tokens.length === 0) {
+      console.error('No valid FCM tokens found in the response');
       return res.status(400).json({ 
         success: false, 
         message: 'No valid FCM tokens found',
-        debug: { receivedUsers: users.length, validTokens: tokens.length }
+        debug: { 
+          receivedUsers: users.length, 
+          validTokens: tokens.length,
+          sampleUser: users[0]
+        }
       });
     }
-    
-    console.log(`Found ${tokens.length} valid FCM tokens out of ${users.length} users`);
 
     // Create a message for each token
     const messages = tokens.map(token => {
@@ -97,39 +98,149 @@ app.post('/api/send-notifications', async (req, res) => {
       return notification;
     });
 
-    // Send all messages
+    console.log('Sending notifications to', messages.length, 'tokens...');
+    const startTime = Date.now();
+    
     const responses = await Promise.all(
-      messages.map(message => 
-        admin.messaging().send(message)
-          .then(response => ({
-            token: message.token,
-            success: true,
-            messageId: response
-          }))
-          .catch(error => ({
-            token: message.token,
-            success: false,
-            error: error.message
-          }))
-      )
+      messages.map((message, index) => {
+        console.log(`Sending message ${index + 1}/${messages.length} to token: ${message.token.substring(0, 20)}...`);
+        return admin.messaging().send(message)
+          .then(response => {
+            console.log(`Successfully sent to token (${index + 1}):`, response);
+            return {
+              token: message.token.substring(0, 20) + '...',
+              success: true,
+              messageId: response
+            };
+          })
+          .catch(error => {
+            console.error(`Error sending to token (${index + 1}):`, error.message);
+            return {
+              token: message.token.substring(0, 20) + '...',
+              success: false,
+              error: error.message
+            };
+          });
+      })
     );
+    
+    const endTime = Date.now();
+    console.log(`Notification sending completed in ${(endTime - startTime) / 1000} seconds`);
 
-    // Count successful and failed notifications
     const successCount = responses.filter(r => r.success).length;
     const failedCount = responses.length - successCount;
-
-    res.json({
-      success: true,
-      message: `Notifications sent successfully to ${successCount} devices, ${failedCount} failed`,
-      results: responses
+    
+    console.log('Notification Summary:', {
+      total: responses.length,
+      success: successCount,
+      failed: failedCount,
+      successRate: responses.length > 0 ? (successCount / responses.length * 100).toFixed(2) + '%' : '0%'
     });
 
+    return {
+      success: true,
+      message: `Notifications sent successfully to ${successCount} devices, ${failedCount} failed`,
+      summary: {
+        total: responses.length,
+        success: successCount,
+        failed: failedCount,
+        successRate: responses.length > 0 ? (successCount / responses.length * 100).toFixed(2) + '%' : '0%'
+      },
+      results: responses
+    };
+    
   } catch (error) {
-    console.error('Error sending notifications:', error);
-    res.status(500).json({
+    console.error('Error in processUsers:', {
+      message: error.message,
+      stack: error.stack
+    });
+    
+    throw error; // Re-throw to be handled by the calling function
+  }
+}
+
+// Send notification to all users by fetching FCM tokens from the API
+app.post('/api/send-notifications', async (req, res) => {
+  try {
+    const { title, message, imageUrl, data = {} } = req.body;
+    
+    if (!title || !message) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Title and message are required' 
+      });
+    }
+
+    const fcmApiUrl = 'https://kannadigaramandi.com/APIs/fethfcmtoken';
+    
+    try {
+      console.log(`Fetching FCM tokens from: ${fcmApiUrl}`);
+      const response = await axios.get(fcmApiUrl, {
+        timeout: 10000,
+        headers: {
+          'Accept': 'application/json',
+          'User-Agent': 'ParkMyWheels-Notification-Service/1.0'
+        }
+      });
+
+      if (!response.data) {
+        throw new Error('Empty response from FCM token API');
+      }
+
+      const users = Array.isArray(response.data) ? response.data : [response.data];
+      
+      if (users.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'No users found to send notifications',
+          debug: { 
+            url: fcmApiUrl, 
+            status: response.status 
+          }
+        });
+      }
+
+      // Process the users and send notifications
+      const result = await processUsers(users, { title, message, imageUrl, data }, res);
+      return res.json(result);
+
+    } catch (error) {
+      console.error('Error in notification service:', {
+        message: error.message,
+        stack: error.stack,
+        request: {
+          body: req.body,
+          headers: req.headers
+        },
+        ...(error.response && {
+          status: error.response.status,
+          statusText: error.response.statusText,
+          data: error.response.data
+        })
+      });
+
+      const errorResponse = {
+        success: false,
+        message: 'Failed to process notification request',
+        error: error.message
+      };
+
+      if (error.response) {
+        errorResponse.debug = {
+          status: error.response.status,
+          statusText: error.response.statusText
+        };
+      }
+
+      return res.status(error.response?.status || 500).json(errorResponse);
+    }
+  } catch (error) {
+    console.error('Unexpected error in notification endpoint:', error);
+    return res.status(500).json({
       success: false,
-      message: 'Failed to send notifications',
-      error: error.message
+      message: 'Internal server error',
+      error: process.env.NODE_ENV === 'production' ? 'An unexpected error occurred' : error.message,
+      ...(process.env.NODE_ENV !== 'production' && { stack: error.stack })
     });
   }
 });
