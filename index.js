@@ -171,20 +171,55 @@ app.post('/api/send-notifications', async (req, res) => {
       });
     }
 
-    const fcmApiUrl = 'https://kannadigaramandi.com/APIs/fethfcmtoken';
+    const fcmApiUrl = process.env.FCM_API_URL || 'https://kannadigaramandi.com/APIs/fetchfcmtoken.php';
     
     try {
       console.log(`Fetching FCM tokens from: ${fcmApiUrl}`);
-      const response = await axios.get(fcmApiUrl, {
-        timeout: 10000,
-        headers: {
-          'Accept': 'application/json',
-          'User-Agent': 'ParkMyWheels-Notification-Service/1.0'
-        }
-      });
+      
+      // Try with different HTTP methods and endpoints
+      const endpointsToTry = [
+        { method: 'get', url: fcmApiUrl },
+        { method: 'post', url: fcmApiUrl },
+        { method: 'get', url: fcmApiUrl.toLowerCase() },
+        { method: 'get', url: fcmApiUrl.replace('APIs', 'api') },
+      ];
 
-      if (!response.data) {
-        throw new Error('Empty response from FCM token API');
+      let response;
+      let lastError;
+
+      for (const endpoint of endpointsToTry) {
+        try {
+          console.log(`Trying ${endpoint.method.toUpperCase()} ${endpoint.url}`);
+          response = await axios({
+            method: endpoint.method,
+            url: endpoint.url,
+            timeout: 10000,
+            headers: {
+              'Accept': 'application/json',
+              'Content-Type': 'application/json',
+              'User-Agent': 'ParkMyWheels-Notification-Service/1.0'
+            },
+            // Add any required authentication headers here if needed
+            // headers: {
+            //   'Authorization': 'Bearer YOUR_AUTH_TOKEN',
+            //   ...
+            // },
+            // Uncomment and add any required request data if needed
+            // data: {}
+          });
+
+          if (response.data) {
+            console.log(`Successfully received response from ${endpoint.method.toUpperCase()} ${endpoint.url}`);
+            break;
+          }
+        } catch (error) {
+          lastError = error;
+          console.warn(`Attempt failed (${endpoint.method.toUpperCase()} ${endpoint.url}):`, error.message);
+        }
+      }
+
+      if (!response || !response.data) {
+        throw lastError || new Error('Failed to fetch FCM tokens: No successful response from any endpoint');
       }
 
       const users = Array.isArray(response.data) ? response.data : [response.data];
